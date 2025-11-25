@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>QuestReader v5.5 Progress and Time</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- JSZip & ePub.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.1.5/jszip.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/epubjs/dist/epub.min.js"></script>
+
+    <!-- LocalForage -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body, html {
+            height: 100%; width: 100%; overflow: hidden; user-select: none;
+            font-family: 'Inter', sans-serif;
+        }
+
+        /* Mode Styles */
+        body.mode-normal { background-color: #111827; color: #e5e7eb; }
+        body.mode-passthrough { background-color: transparent !important; color: #ffffff; }
+        .epub-view > iframe { border: none !important; }
+
+        /* --- NAVIGATION ARROWS (Half Transparent) --- */
+        .nav-zone {
+            position: absolute; top: 0; bottom: 0; width: 15%; z-index: 40;
+            display: flex; align-items: center; justify-content: center; cursor: pointer;
+            transition: background 0.2s;
+        }
+        .nav-zone:hover { 
+            background-color: rgba(255, 255, 255, 0.05); /* Highlight area on hover */
+        }
+        .nav-zone i { 
+            opacity: 0.5; /* Default half transparent */
+            transform: scale(1.0); 
+            transition: opacity 0.2s, transform 0.2s; 
+            color: #fff;
+            width: 40px;
+            height: 40px;
+        }
+        .nav-zone:hover i { 
+            opacity: 1.0; /* Fully opaque on hover */
+            transform: scale(1.2); /* Slight scale up for pop effect */
+        }
+
+        /* --- AUTO-HIDE MENUS --- */
+        
+        .top-trigger-zone {
+            position: absolute; top: 0; left: 0; right: 0; height: 15vh; z-index: 60;
+            display: flex; justify-content: center; align-items: flex-start;
+        }
+        .top-bar { 
+            margin-top: 20px;
+            transform: translateY(-150%); 
+            transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1); 
+        }
+        .top-trigger-zone:hover .top-bar { transform: translateY(0); }
+
+        .bottom-trigger-zone {
+            position: absolute; bottom: 0; left: 0; right: 0; height: 20vh; z-index: 60;
+            display: flex; align-items: flex-end; justify-content: center; pointer-events: none;
+        }
+        .bottom-trigger-zone > div { pointer-events: auto; }
+        .bottom-bar {
+            margin-bottom: 30px;
+            transform: translateY(150%); 
+            opacity: 0; 
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .bottom-trigger-zone:hover .bottom-bar { transform: translateY(0); opacity: 1; }
+
+        /* Loader */
+        .loader {
+            border: 4px solid rgba(255,255,255,0.1); border-left-color: #60a5fa;
+            border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="mode-normal">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- GLOBAL CONFIGS & HELPERS ---
+        localforage.config({ name: 'QuestReaderLibrary', storeName: 'books' });
+
+        const DICT_SYSTEM_PROMPT = "You are a multilingual dictionary and translator tool. Provide a concise definition and translation (if necessary) for the user's query. The query can be in English, French, Spanish, or Simplified Chinese. Respond only with the definition, part of speech, and origin information in Markdown format.";
+
+        // --- HELPER: API Call (Dictionary) ---
+        const fetchDefinition = async (word, systemInstruction) => {
+            const apiKey = "";
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            const payload = {
+                contents: [{ parts: [{ text: `Provide the definition and language details for the following word/phrase: "${word}"` }] }],
+                systemInstruction: { parts: [{ text: systemInstruction }] },
+                config: { temperature: 0.1 }
+            };
+
+            for (let i = 0; i < 3; i++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    if (!response.ok) {
+                        if (response.status === 429 && i < 2) {
+                            await new Promise(res => setTimeout(res, Math.pow(2, i) * 1000));
+                            continue;
+                        }
+                        throw new Error(`API failed with status ${response.status}`);
+                    }
+
+                    const result = await response.json();
+                    return result.candidates?.[0]?.content?.parts?.[0]?.text || "Definition not found.";
+
+                } catch (error) {
+                    console.error("Gemini API Error:", error);
+                    return `Error fetching definition: ${error.message}`;
+                }
+            }
+            return "Failed to fetch definition after multiple retries.";
+        };
+
+        // --- HELPER: Toast Notification ---
+        const Toast = ({ message }) => (
+            <div className="fixed top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 z-[100] bg-black/90 backdrop-blur px-6 py-4 rounded-xl shadow-2xl border border-white/20 animate-pulse">
+                <div className="flex items-center gap-3 text-white font-bold text-lg">
+                    <i data-lucide="check-circle" className="text-green-400"></i>
+                    {message}
+                </div>
+            </div>
+        );
+
+        // --- HELPER: Sidebar for TOC/Bookmarks ---
+        const Sidebar = ({ title, items, onClose, onItemClick, emptyMsg, onDelete }) => {
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+            
+            const isBookmarkMode = title === "Your Bookmarks";
+
+            return (
+                <div className="absolute left-0 top-0 bottom-0 w-80 bg-gray-900/95 backdrop-blur z-[80] p-4 flex flex-col border-r border-gray-700 animate-fade-in shadow-2xl">
+                    <div className="flex justify-between items-center mb-4 border-b border-gray-700 pb-2">
+                        <h3 className="font-bold text-xl text-white">{title}</h3>
+                        <button onClick={onClose} className="p-2 hover:bg-white/10 rounded-full"><i data-lucide="x" className="text-white w-6 h-6"></i></button>
+                    </div>
+                    <div className="overflow-y-auto flex-1 space-y-1">
+                        {items.length === 0 && <p className="text-gray-500 text-center mt-10">{emptyMsg}</p>}
+                        {items.map((item, i) => (
+                            <div key={i} className="flex items-start group"> 
+                                <button onClick={() => onItemClick(item)} className="w-full text-left text-gray-300 py-3 px-3 hover:bg-white/10 rounded-lg text-sm transition-colors flex justify-between items-start flex-1">
+                                    <span className={`flex-1 line-clamp-2`}>{item.label}</span>
+                                    {item.sub && <span className="text-xs text-gray-500 group-hover:text-gray-300 ml-2 whitespace-nowrap">{item.sub}</span>}
+                                </button>
+                                
+                                {/* Bookmark Deletion Option */}
+                                {isBookmarkMode && onDelete && (
+                                    <button 
+                                        onClick={(e) => { e.stopPropagation(); onDelete(item.raw); }} 
+                                        className="p-2 ml-2 mt-2 text-red-400 hover:bg-red-400/20 rounded-full flex-shrink-0"
+                                        title="Delete Bookmark"
+                                    >
+                                        <i data-lucide="trash-2" className="w-4 h-4"></i>
+                                    </button>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+        
+        // --- HELPER: Dictionary Modal ---
+        const DictionaryModal = ({ initialQuery, definition, onClose, onSearch, dictQuery, setDictQuery }) => {
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+
+            // Basic Markdown rendering for definition result
+            const renderMarkdown = (text) => {
+                let html = text
+                    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') 
+                    .replace(/\*(.*?)\*/g, '<em>$1</em>') 
+                    .replace(/^- (.*)/gm, '<li>$1</li>'); 
+                
+                // Simple bullet list conversion for display
+                if (html.includes('<li>')) {
+                    html = '<ul>' + html + '</ul>';
+                }
+
+                return { __html: html };
+            };
+
+            return (
+                <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+                    <div className="bg-gray-800 rounded-xl shadow-2xl w-full max-w-lg border border-white/20">
+                        <div className="flex justify-between items-center p-4 border-b border-gray-700">
+                            <h3 className="text-xl font-bold text-blue-400">Dictionary Search</h3>
+                            <button onClick={onClose} className="p-2 hover:bg-white/10 rounded-full text-white">
+                                <i data-lucide="x" className="w-6 h-6"></i>
+                            </button>
+                        </div>
+                        <div className="p-4">
+                            <form onSubmit={onSearch} className="flex gap-2 mb-4">
+                                <input 
+                                    type="text" 
+                                    value={dictQuery} 
+                                    onChange={(e) => setDictQuery(e.target.value)} 
+                                    placeholder="Enter word in English, French, Spanish, or Chinese"
+                                    className="flex-1 p-3 rounded-lg bg-gray-700 text-white placeholder-gray-400 focus:ring-2 focus:ring-blue-500 border-none"
+                                />
+                                <button type="submit" className="bg-blue-600 hover:bg-blue-500 text-white font-bold px-5 py-2 rounded-lg transition-colors flex items-center gap-2">
+                                    <i data-lucide="search" className="w-5 h-5"></i>
+                                </button>
+                            </form>
+                            {definition && (
+                                <div className="mt-4 p-4 bg-gray-700/50 rounded-lg max-h-60 overflow-y-auto text-gray-200 text-sm">
+                                    <h4 className="font-semibold text-white mb-2 border-b border-gray-600 pb-1">Definition for "{initialQuery || dictQuery}":</h4>
+                                    <div dangerouslySetInnerHTML={renderMarkdown(definition)} />
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- MAIN APP (LIBRARY) ---
+        const App = () => {
+            const [view, setView] = useState('library'); 
+            const [library, setLibrary] = useState([]);
+            const [currentBookData, setCurrentBookData] = useState(null);
+            const [isPassthrough, setIsPassthrough] = useState(false);
+            const [loading, setLoading] = useState(false);
+            const [loadingMsg, setLoadingMsg] = useState('');
+
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+
+            useEffect(() => {
+                document.body.className = isPassthrough ? 'mode-passthrough' : 'mode-normal';
+            }, [isPassthrough]);
+
+            useEffect(() => { loadLibrary(); }, []);
+
+            const loadLibrary = async () => {
+                const keys = await localforage.keys();
+                const books = [];
+                for (const key of keys) {
+                    if (key.endsWith('_meta')) {
+                        const meta = await localforage.getItem(key);
+                        if (meta) books.push({ ...meta, id: key.replace('_meta', '') });
+                    }
+                }
+                setLibrary(books.sort((a, b) => b.timestamp - a.timestamp));
+            };
+
+            const handleFileUpload = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                setLoading(true); setLoadingMsg('Importing...');
+                try {
+                    const id = Date.now().toString();
+                    const meta = {
+                        title: file.name.replace('.epub', ''),
+                        dateAdded: new Date().toLocaleDateString(),
+                        timestamp: Date.now(),
+                        size: (file.size / 1024 / 1024).toFixed(2) + ' MB',
+                        lastLocation: null, 
+                        bookmarks: []
+                    };
+                    await localforage.setItem(id, file);
+                    await localforage.setItem(id + '_meta', meta);
+                    await loadLibrary();
+                } catch (err) { console.error("Storage Error:", err); /* Removed alert */ }
+                setLoading(false);
+            };
+
+            const deleteBook = async (id, e) => {
+                e.stopPropagation();
+                if (!window.confirm("Delete book? This action cannot be undone.")) return;
+                await localforage.removeItem(id);
+                await localforage.removeItem(id + '_meta');
+                loadLibrary();
+            };
+
+            const openBook = async (id) => {
+                setLoading(true); setLoadingMsg('Opening...');
+                try {
+                    const blob = await localforage.getItem(id);
+                    const meta = await localforage.getItem(id + '_meta');
+                    if (blob) {
+                        setCurrentBookData({ blob, meta, id });
+                        setView('reader');
+                    }
+                } catch (err) { console.error(err); }
+                setLoading(false);
+            };
+
+            return (
+                <div className="h-screen w-screen relative overflow-hidden">
+                    {loading && (
+                        <div className="absolute inset-0 z-[100] flex flex-col items-center justify-center bg-black/90 backdrop-blur">
+                            <div className="loader mb-4"></div>
+                            <p className="text-white font-bold">{loadingMsg}</p>
+                        </div>
+                    )}
+
+                    {view === 'library' && (
+                        <div className="h-full flex flex-col p-6 bg-gray-900 text-white">
+                            <div className="flex justify-between items-center mb-6 bg-gray-800 p-4 rounded-xl shadow-lg">
+                                <h1 className="text-2xl font-bold text-blue-400 tracking-wider">QUEST READER LIBRARY</h1>
+                                <label className="bg-blue-600 hover:bg-blue-500 px-6 py-3 rounded-lg font-bold cursor-pointer flex gap-2 items-center transition-transform active:scale-95">
+                                    <i data-lucide="upload" className="w-5 h-5"></i> Import EPUB
+                                    <input type="file" accept=".epub" onChange={handleFileUpload} className="hidden" />
+                                </label>
+                            </div>
+                            <div className="flex-1 overflow-y-auto grid grid-cols-1 md:grid-cols-3 gap-4 pb-20">
+                                {library.map(book => (
+                                    <div key={book.id} onClick={() => openBook(book.id)} className="bg-gray-800 p-5 rounded-xl hover:bg-gray-700 cursor-pointer transition-all border border-transparent hover:border-blue-500/30 relative group">
+                                        <h3 className="font-bold text-lg line-clamp-2 mb-2">{book.title}</h3>
+                                        <div className="flex justify-between items-end mt-4">
+                                            <div>
+                                                <p className="text-gray-400 text-xs">{book.size}</p>
+                                                {book.lastLocation && <p className="text-blue-400 text-xs mt-1 font-bold">Resume available</p>}
+                                            </div>
+                                            <button onClick={(e) => deleteBook(book.id, e)} className="p-2 text-gray-500 hover:text-red-400 hover:bg-black/20 rounded-full transition-colors">
+                                                <i data-lucide="trash-2" className="w-5 h-5"></i>
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {view === 'reader' && (
+                        <Reader 
+                            bookData={currentBookData} 
+                            isPassthrough={isPassthrough} 
+                            togglePassthrough={() => setIsPassthrough(!isPassthrough)}
+                            goHome={() => { loadLibrary(); setView('library'); }}
+                            setLoading={setLoading}
+                            setLoadingMsg={setLoadingMsg}
+                        />
+                    )}
+                </div>
+            );
+        };
+
+        // --- READER COMPONENT ---
+        const Reader = ({ bookData, isPassthrough, togglePassthrough, goHome, setLoading, setLoadingMsg }) => {
+            const viewerRef = useRef(null);
+            const [rendition, setRendition] = useState(null);
+            const [fontSize, setFontSize] = useState(120);
+            const [locationLabel, setLocationLabel] = useState('');
+            const [progressPercentage, setProgressPercentage] = useState(0); // NEW: State for reading progress
+            const [currentCfi, setCurrentCfi] = useState(null);
+            const [toc, setToc] = useState([]);
+            const [sidebarMode, setSidebarMode] = useState(null);
+            const [bookmarks, setBookmarks] = useState(bookData.meta.bookmarks || []);
+            const [toast, setToast] = useState(null);
+            const [currentTime, setCurrentTime] = useState(new Date()); // NEW: State for current time
+            
+            // Dictionary State
+            const [isDictModalOpen, setIsDictModalOpen] = useState(false);
+            const [dictQuery, setDictQuery] = useState('');
+            const [dictResult, setDictResult] = useState('');
+            const [initialDictQuery, setInitialDictQuery] = useState('');
+
+            // NEW: Clock useEffect
+            useEffect(() => {
+                const timer = setInterval(() => setCurrentTime(new Date()), 1000);
+                return () => clearInterval(timer);
+            }, []);
+
+            // Force refresh icons on every render
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+
+            // Initialize Book and Listeners
+            useEffect(() => {
+                const book = ePub(bookData.blob);
+                const rend = book.renderTo(viewerRef.current, {
+                    width: "100%", height: "100%", flow: "paginated", manager: "default"
+                });
+                setRendition(rend);
+
+                const startLocation = bookData.meta.lastLocation || undefined;
+                rend.display(startLocation);
+
+                book.loaded.navigation.then(nav => setToc(nav.toc));
+
+                rend.on("relocated", (loc) => {
+                    const cfi = loc.start.cfi;
+                    const percentage = Math.round(loc.start.percentage * 100); // Calculate percentage
+                    
+                    setCurrentCfi(cfi);
+                    setProgressPercentage(percentage); // Set percentage
+                    setLocationLabel(loc.start.location > 0 ? `Page ${loc.start.location}` : '');
+                    
+                    localforage.getItem(bookData.id + '_meta').then(meta => {
+                        if (meta) {
+                            meta.lastLocation = cfi;
+                            localforage.setItem(bookData.id + '_meta', meta);
+                        }
+                    });
+                });
+
+                // Selection Dictionary Listener
+                rend.on("selected", (cfiRange, contents) => {
+                    const selectedText = rendition.getRange(cfiRange).toString().trim();
+                    
+                    if (selectedText.length > 1 && selectedText.length < 50) {
+                        setDictQuery(selectedText);
+                        setInitialDictQuery(selectedText);
+                        setDictResult('');
+                        setIsDictModalOpen(true);
+                    }
+                });
+                
+                return () => book.destroy();
+            }, [bookData.id]);
+
+            // Styles
+            useEffect(() => {
+                if (rendition) applyStyle(rendition, fontSize, isPassthrough);
+            }, [isPassthrough, fontSize, rendition]);
+
+            const applyStyle = (rend, size, passthrough) => {
+                const theme = passthrough ? {
+                    "p, li, span": { "color": "#ffffff !important", "font-weight": "600 !important", "text-shadow": "2px 2px 3px #000000 !important" },
+                    "h1, h2, h3": { "color": "#60a5fa !important", "text-shadow": "2px 2px 3px #000000 !important" },
+                } : {
+                    "p, li, span": { "color": "#d1d5db !important" },
+                    "h1, h2, h3": { "color": "#f3f4f6 !important" },
+                    "body": { "background-color": "#111827 !important" }
+                };
+                rend.themes.default({
+                    "p": { "font-family": "sans-serif !important", "font-size": `${size}% !important`, "line-height": "1.6 !important", ...theme["p, li, span"] },
+                    ...theme
+                });
+            };
+
+            // Smart Bookmark Naming (No Book Title)
+            const addBookmark = async () => {
+                if (!currentCfi || !rendition) return;
+
+                const contents = rendition.getContents();
+                let contextText = "Page context not captured.";
+                try {
+                    const frameBody = contents.document.body;
+                    let rawText = frameBody.innerText || frameBody.textContent || "";
+                    
+                    // Clean up text for sentence splitting
+                    rawText = rawText.trim().replace(/(\r\n|\n|\r)/gm, ' ').replace(/\s{2,}/g, ' ');
+
+                    // Attempt to capture up to two full sentences
+                    const sentences = rawText.split('. ').filter(s => s.trim().length > 0);
+                    const firstTwoLines = sentences.slice(0, 2).join('. ') + (sentences.length > 0 ? '.' : '');
+                    
+                    // Fallback to substring if sentences are short/non-existent
+                    contextText = firstTwoLines.length > 15 ? firstTwoLines : rawText.substring(0, 150) + (rawText.length > 150 ? '...' : '');
+
+                } catch (e) {
+                    console.error("Failed to extract content for bookmark:", e);
+                }
+
+                const bookmarkName = contextText.trim();
+
+                const newBookmark = {
+                    cfi: currentCfi,
+                    label: bookmarkName, 
+                    timestamp: Date.now()
+                };
+                const updatedBookmarks = [newBookmark, ...bookmarks];
+                setBookmarks(updatedBookmarks);
+                const meta = await localforage.getItem(bookData.id + '_meta');
+                if (meta) {
+                    meta.bookmarks = updatedBookmarks;
+                    await localforage.setItem(bookData.id + '_meta', meta);
+                }
+                setToast("Bookmark Saved: " + bookmarkName.substring(0, 30) + '...');
+                setTimeout(() => setToast(null), 3000);
+            };
+
+            // Bookmark Deletion Handler
+            const deleteBookmark = async (bookmark) => {
+                if (!confirm(`Delete bookmark?\n\n"${bookmark.label.substring(0, 50)}..."`)) return;
+
+                const updatedBookmarks = bookmarks.filter(b => b.timestamp !== bookmark.timestamp);
+                setBookmarks(updatedBookmarks);
+                const meta = await localforage.getItem(bookData.id + '_meta');
+                if (meta) {
+                    meta.bookmarks = updatedBookmarks;
+                    await localforage.setItem(bookData.id + '_meta', meta);
+                    setToast("Bookmark deleted.");
+                    setTimeout(() => setToast(null), 2000);
+                }
+            };
+
+            const navigateTo = (href) => {
+                rendition.display(href);
+                setSidebarMode(null);
+            };
+            
+            const handleDictionarySearch = async (e) => {
+                e.preventDefault();
+                const query = dictQuery.trim();
+                if (!query) return;
+
+                setInitialDictQuery(query);
+                setDictResult('');
+
+                setLoading(true);
+                setLoadingMsg(`Searching for "${query}"...`);
+                
+                const result = await fetchDefinition(query, DICT_SYSTEM_PROMPT);
+                
+                setDictResult(result);
+                setLoading(false);
+            };
+
+            const openDictionary = () => {
+                setDictQuery('');
+                setInitialDictQuery('');
+                setDictResult('');
+                setIsDictModalOpen(true);
+            }
+
+            const closeDictionary = () => {
+                setIsDictModalOpen(false);
+                setDictResult('');
+                setDictQuery('');
+                setInitialDictQuery('');
+                if(rendition) rendition.getSelection().removeAllRanges();
+            }
+
+
+            return (
+                <div className="h-full w-full relative">
+                    {toast && <Toast message={toast} />}
+                    
+                    {/* Dictionary Modal */}
+                    {isDictModalOpen && (
+                        <DictionaryModal
+                            initialQuery={initialDictQuery}
+                            definition={dictResult}
+                            onClose={closeDictionary}
+                            onSearch={handleDictionarySearch}
+                            dictQuery={dictQuery}
+                            setDictQuery={setDictQuery}
+                        />
+                    )}
+
+                    {/* --- TOP MENU (Navigation & Actions) --- */}
+                    <div className="top-trigger-zone group">
+                        <div className="top-bar flex items-center gap-2 bg-black/85 backdrop-blur-md border border-white/20 px-4 py-3 rounded-full shadow-2xl pointer-events-auto">
+                            
+                            <button onClick={goHome} className="p-2 hover:bg-white/10 rounded-full text-gray-300 hover:text-white" title="Back to Library">
+                                <i data-lucide="arrow-left" className="w-5 h-5"></i>
+                            </button>
+
+                            <div className="w-px h-6 bg-white/20 mx-1"></div>
+
+                            {/* Chapters */}
+                            <button 
+                                onClick={() => setSidebarMode(sidebarMode === 'toc' ? null : 'toc')} 
+                                className={`flex items-center gap-2 px-3 py-2 rounded-lg transition-colors ${sidebarMode === 'toc' ? 'bg-blue-600 text-white' : 'text-gray-200 hover:bg-white/10'}`}
+                                title="Chapters"
+                            >
+                                <i data-lucide="list" className="w-5 h-5"></i>
+                            </button>
+
+                            {/* Bookmarks List */}
+                            <button 
+                                onClick={() => setSidebarMode(sidebarMode === 'bookmarks' ? null : 'bookmarks')} 
+                                className={`flex items-center gap-2 px-3 py-2 rounded-lg transition-colors relative ${sidebarMode === 'bookmarks' ? 'bg-blue-600 text-white' : 'text-gray-200 hover:bg-white/10'}`}
+                                title="Saved Pages"
+                            >
+                                <i data-lucide="bookmark" className="w-5 h-5"></i>
+                                {bookmarks.length > 0 && <span className="absolute top-1 right-1 w-2 h-2 bg-blue-400 rounded-full shadow-sm"></span>}
+                            </button>
+
+                            {/* Add Bookmark (Star) */}
+                            <button onClick={addBookmark} className="p-3 rounded-lg text-gray-300 hover:text-yellow-400 hover:bg-white/10 transition-colors" title="Bookmark Current Page">
+                                <i data-lucide="star" className="w-5 h-5"></i>
+                            </button>
+
+                            <div className="w-px h-6 bg-white/20 mx-1"></div>
+
+                            {/* Dictionary */}
+                            <button onClick={openDictionary} className="p-3 rounded-lg text-gray-300 hover:text-blue-400 hover:bg-white/10 transition-colors" title="Dictionary Lookup">
+                                <i data-lucide="book-open" className="w-5 h-5"></i>
+                            </button>
+
+                            <div className="w-px h-6 bg-white/20 mx-1"></div>
+
+                            {/* Fonts */}
+                            <div className="flex items-center gap-2 bg-white/5 rounded-lg p-1">
+                                <button onClick={() => setFontSize(s => Math.max(80, s-10))} className="p-2 hover:bg-white/10 rounded-lg text-gray-300" title="Decrease Font"><i data-lucide="minus" className="w-5 h-5"></i></button>
+                                <span className="font-mono font-bold w-10 text-center text-white text-sm">{fontSize}%</span>
+                                <button onClick={() => setFontSize(s => Math.min(300, s+10))} className="p-2 hover:bg-white/10 rounded-lg text-gray-300" title="Increase Font"><i data-lucide="plus" className="w-5 h-5"></i></button>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Page Turn Zones (Half Transparent by default) */}
+                    <div className="nav-zone left-0" onClick={() => rendition?.prev()} title="Prev">
+                        <i data-lucide="chevron-left" className="w-20 h-20 text-white drop-shadow-md"></i>
+                    </div>
+                    <div className="nav-zone right-0" onClick={() => rendition?.next()} title="Next">
+                        <i data-lucide="chevron-right" className="w-20 h-20 text-white drop-shadow-md"></i>
+                    </div>
+
+                    {/* Content (Increased Padding-Bottom for margin fix) */}
+                    <div className={`absolute inset-0 z-0 ${!isPassthrough && 'bg-gray-900'} pb-12`}>
+                        <div ref={viewerRef} className="h-full w-full"></div>
+                    </div>
+
+                    {/* --- BOTTOM MENU (Settings, Time, and Progress) --- */}
+                    <div className="bottom-trigger-zone group">
+                        <div className="bottom-bar bg-black/85 backdrop-blur-xl border border-white/20 px-6 py-3 rounded-2xl flex items-center gap-4 shadow-2xl">
+                            
+                            {/* Passthrough Toggle */}
+                            <button onClick={togglePassthrough} className={`p-3 rounded-lg transition-colors ${isPassthrough ? 'text-blue-400 bg-blue-400/10' : 'text-gray-300 hover:bg-white/10'}`} title="Toggle AR Mode">
+                                <i data-lucide={isPassthrough ? "glasses" : "monitor"} className="w-6 h-6"></i>
+                            </button>
+                            
+                            <div className="w-px h-8 bg-white/20"></div>
+
+                            {/* Clock (HH:MM) */}
+                            <span className="text-sm text-gray-400 font-mono bg-black/50 px-3 py-1 rounded-full whitespace-nowrap flex items-center gap-1">
+                                <i data-lucide="clock" className="w-4 h-4 mr-1 text-gray-500"></i>
+                                {currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+
+                            {/* Percentage Read */}
+                            <span className="ml-2 text-sm font-bold text-blue-300 bg-black/50 px-3 py-1 rounded-full whitespace-nowrap flex items-center gap-1">
+                                <i data-lucide="circle-dot" className="w-4 h-4 text-blue-400"></i>
+                                {progressPercentage}% Read
+                            </span>
+
+                            {/* Progress Indicator (Page X/Y) */}
+                            {locationLabel && (
+                                <>
+                                <div className="w-px h-8 bg-white/20"></div>
+                                <span className="ml-2 text-sm text-gray-400 font-mono bg-black/50 px-3 py-1 rounded-full">{locationLabel}</span>
+                                </>
+                            )}
+                        </div>
+                    </div>
+
+                    {/* Sidebar Overlays */}
+                    {sidebarMode === 'toc' && (
+                        <Sidebar 
+                            title="Table of Contents" 
+                            items={toc} 
+                            onClose={() => setSidebarMode(null)} 
+                            onItemClick={(item) => navigateTo(item.href)}
+                            emptyMsg="No chapters found."
+                        />
+                    )}
+
+                    {sidebarMode === 'bookmarks' && (
+                        <Sidebar 
+                            title="Your Bookmarks" 
+                            items={bookmarks.map(b => ({ label: b.label, sub: new Date(b.timestamp).toLocaleDateString(), href: b.cfi, raw: b }))} 
+                            onClose={() => setSidebarMode(null)} 
+                            onItemClick={(item) => navigateTo(item.href)}
+                            onDelete={deleteBookmark}
+                            emptyMsg="No bookmarks yet."
+                        />
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
